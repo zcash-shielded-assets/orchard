@@ -46,18 +46,17 @@ use ff::{Field, PrimeField};
 use group::{Curve, Group, GroupEncoding};
 #[cfg(feature = "circuit")]
 use halo2_proofs::plonk::Assigned;
-use pasta_curves::{
-    arithmetic::{CurveAffine, CurveExt},
-    pallas,
-};
+use pasta_curves::{arithmetic::CurveAffine, pallas};
 use rand::Rng;
 
 use subtle::CtOption;
 
 use crate::{
-    constants::fixed_bases::{VALUE_COMMITMENT_PERSONALIZATION, VALUE_COMMITMENT_R_BYTES},
+    constants::fixed_bases::{value_commit_r, value_commit_v},
     primitives::redpallas::{self, Binding},
 };
+
+mod commitment_table;
 
 /// Maximum note value.
 pub const MAX_NOTE_VALUE: u64 = u64::MAX;
@@ -360,21 +359,22 @@ impl ValueCommitment {
     /// Defined in [Zcash Protocol Spec § 5.4.8.3: Homomorphic Pedersen commitments (Sapling and Orchard)][concretehomomorphiccommit].
     ///
     /// [concretehomomorphiccommit]: https://zips.z.cash/protocol/nu5.pdf#concretehomomorphiccommit
-    #[allow(non_snake_case)]
     pub fn derive(value: ValueSum, rcv: ValueCommitTrapdoor) -> Self {
-        Self::derive_with_asset(value, rcv, crate::note::AssetBase::zatoshi())
+        Self::derive_with_base(value, rcv, value_commit_v::generator().into())
     }
 
     /// Derives a ZSA value commitment using the provided asset base.
-    #[allow(non_snake_case)]
     pub fn derive_with_asset(
         value: ValueSum,
         rcv: ValueCommitTrapdoor,
         asset: crate::note::AssetBase,
     ) -> Self {
-        let hasher = pallas::Point::hash_to_curve(VALUE_COMMITMENT_PERSONALIZATION);
-        let V = asset.cv_base();
-        let R = hasher(&VALUE_COMMITMENT_R_BYTES);
+        Self::derive_with_base(value, rcv, asset.cv_base())
+    }
+
+    #[allow(non_snake_case)]
+    fn derive_with_base(value: ValueSum, rcv: ValueCommitTrapdoor, V: pallas::Point) -> Self {
+        let R = value_commit_r::generator();
         let abs_value = u64::try_from(value.0.abs()).expect("value must be in valid range");
 
         let value = if value.0.is_negative() {
@@ -384,6 +384,43 @@ impl ValueCommitment {
         };
 
         ValueCommitment(V * value + R * rcv.0)
+    }
+
+    /// Derives the commitment to a public value with a zero trapdoor.
+    ///
+    /// This equals `derive(value, ValueCommitTrapdoor::zero())`.
+    ///
+    /// # Security
+    ///
+    /// This runs in variable time with respect to `value`. **`value` must be public.**
+    /// Use [`ValueCommitment::derive`] for a note's value.
+    pub fn derive_public(value: ValueSum) -> Self {
+        let mut magnitude = u64::try_from(value.0.abs()).expect("value must be in valid range");
+        let mut commitment = pallas::Point::identity();
+        // Signed radix-`RADIX` digits need at most `WINDOWS` windows for a u64,
+        // including carry. Both the lookup indices and the branches depend only on
+        // this public value.
+        for window in &commitment_table::TABLE {
+            if magnitude == 0 {
+                break;
+            }
+            // The mask bounds this digit to 0..RADIX, which fits in usize.
+            let digit = (magnitude & commitment_table::DIGIT_MASK) as usize;
+            magnitude >>= commitment_table::WINDOW_BITS;
+            if digit > commitment_table::HALF_RADIX {
+                // Rewrite as the negative digit `digit - RADIX` and carry one.
+                magnitude += 1;
+                let negated = commitment_table::RADIX as usize - digit;
+                commitment -= &window[negated - 1];
+            } else if digit != 0 {
+                commitment += &window[digit - 1];
+            }
+        }
+        ValueCommitment(if value.0.is_negative() {
+            -commitment
+        } else {
+            commitment
+        })
     }
 
     pub(crate) fn into_bvk(self) -> redpallas::VerificationKey<Binding> {
@@ -486,16 +523,31 @@ pub mod testing {
 }
 
 #[cfg(test)]
+mod public_balance_tests;
+
+#[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::{
-        testing::{arb_note_value_bounded, arb_trapdoor, arb_value_sum_bounded},
+        testing::{arb_note_value_bounded, arb_trapdoor, arb_value_sum, arb_value_sum_bounded},
         BalanceError, ValueCommitTrapdoor, ValueCommitment, ValueSum, MAX_NOTE_VALUE,
     };
-    use crate::primitives::redpallas;
+    use crate::{note::AssetBase, primitives::redpallas};
 
     proptest! {
+        // `derive` takes the ZEC generator from its precomputed constant, `derive_with_asset`
+        // takes it from the asset base. They must be the same point.
+        #[test]
+        fn zatoshi_asset_matches_the_zec_generator(
+            value in arb_value_sum(),
+            rcv in arb_trapdoor(),
+        ) {
+            let zec = ValueCommitment::derive(value, rcv.clone());
+            let asset = ValueCommitment::derive_with_asset(value, rcv, AssetBase::zatoshi());
+            prop_assert_eq!(zec.to_bytes(), asset.to_bytes());
+        }
+
         #[test]
         fn bsk_consistent_with_bvk(
             values in (1usize..10).prop_flat_map(|n_values|

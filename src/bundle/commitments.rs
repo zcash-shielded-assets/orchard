@@ -172,7 +172,8 @@ pub(crate) fn hash_bundle_txid_data<A: Authorization, V: Copy + Into<i64>>(
     h.update(&[bundle.flag_byte()]);
     h.update(&(*bundle.value_balance()).into().to_le_bytes());
     if format.includes_anchor_in_txid_digest() {
-        h.update(&bundle.anchor().to_bytes());
+        let anchor: Option<crate::Anchor> = (*bundle.anchor()).into();
+        h.update(&anchor.ok_or(CommitmentError::MissingAnchor)?.to_bytes());
     }
     Ok(h.finalize())
 }
@@ -209,7 +210,8 @@ pub(crate) fn hash_bundle_txid_data_zsa<A: Authorization, V: Copy + Into<i64>>(
     agh.update(mh.finalize().as_bytes());
     agh.update(nh.finalize().as_bytes());
     agh.update(&[bundle.flag_byte()]);
-    agh.update(&bundle.anchor().to_bytes());
+    let anchor: Option<crate::Anchor> = (*bundle.anchor()).into();
+    agh.update(&anchor.ok_or(CommitmentError::MissingAnchor)?.to_bytes());
     agh.update(&0u32.to_le_bytes());
     agh.update(
         hasher(ZCASH_ORCHARD_ZSA_BURN_HASH_PERSONALIZATION)

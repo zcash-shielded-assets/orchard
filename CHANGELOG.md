@@ -13,6 +13,66 @@ and this project adheres to Rust's notion of
 - ZSA RNG APIs use `rand_core 0.10` traits; vanilla PCZT decryption helpers explicitly
   decline the distinct ZSA protocol instead of choosing a vanilla domain.
 
+## [0.17.0-pre.0] - 2026-12-08
+
+### Added
+- `orchard::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
+- `orchard::bundle::CommitmentError::MissingAnchor`
+- `orchard::builder::Bundle::<InProgress<P, Unauthorized>>::prepare_with_sighashes` and
+  `orchard::builder::Bundle::<InProgress<Proof, Unauthorized>>::apply_signatures_with_sighashes`,
+  which take one sighash per action plus a separate binding sighash.
+- `orchard::builder::BuildError::SighashCountMismatch`
+- `orchard::pczt::Bundle::finalize_io_with_sighashes`, which signs each dummy spend
+  under its own action's sighash.
+- `orchard::pczt::Bundle::<Unbound>::apply_binding_signature_with_sighashes`
+- `orchard::pczt::TxExtractorError::{SighashCountMismatch, InvalidSpendAuthSig}`,
+  distinguishing digest count mistakes from invalid spend signatures in the
+  per-action binding API. The shared-digest wrapper retains its `Option` return type.
+- `orchard::pczt::IoFinalizerError::SighashCountMismatch`
+- `orchard::bundle::BatchValidator::add_bundle_with_sighashes`, which queues every
+  action under its own sighash and the binding signature under a separate one.
+- `orchard::bundle::BatchError::SighashCountMismatch`
+- `orchard::value::ValueCommitment::derive_public`, a variable-time commitment
+  constructor for public values with a zero trapdoor.
+- `orchard::tree::MerkleHashOrchard` now overrides
+  `incrementalmerkletree::Hashable::combine_pairs`. It returns the same nodes as
+  `Hashable::combine` for each pair, in variable time. With the `multicore`
+  feature flag, it hashes large batches on the current `rayon` thread pool.
+- `runtime-precomputation` feature flag, which enables the `merkle-table`
+  feature of `sinsemilla`. The first Merkle hash or incoming viewing key
+  derivation then builds lookup tables of at least 3473408 bytes, which are
+  kept until the process exits. Incoming viewing key derivation reads these
+  tables at indices taken from the secret `nk`, so hardware signers should
+  leave the feature flag off.
+- `orchard::tree::testing::arb_merkle_hash`, behind the `test-dependencies`
+  feature flag.
+
+### Changed
+- Migrated to `incrementalmerkletree 0.9.1`, `sinsemilla 0.2.1`.
+- `bundle::Authorization` requires an `Anchor` associated type. Complete states
+  use `orchard::Anchor`; `EffectsOnly` uses `Option<orchard::Anchor>`.
+  `Bundle::anchor` and the effects-only constructor use that representation.
+- `orchard::Bundle::{map_authorization, try_map_authorization}` require the
+  target authorization's `Anchor` type to equal the source's. To change the
+  anchor representation, use `map_authorization_with_anchor` or
+  `try_map_authorization_with_anchor`.
+- `Bundle::prepare`, `Bundle::apply_signatures`,
+  `Bundle::<Unbound>::apply_binding_signature`, `pczt::Bundle::finalize_io`, and
+  `BatchValidator::add_bundle` retain the shared-digest convention and are now thin
+  wrappers over the per-action APIs. When signing action by action with
+  `pczt::Action::sign` or `pczt::Action::apply_signature`, pass the digest indexed to
+  that action.
+- Binding validating key derivation commits to the public value balance with
+  `ValueCommitment::derive_public`, which uses a 22 KiB fixed-base table embedded
+  at compile time instead of a full scalar multiplication.
+- `ValueCommitment::derive` reuses the precomputed value-commitment generators
+  instead of deriving them with hash-to-curve on each call. Its scalar
+  multiplication is unchanged.
+- The `multicore` feature flag now enables the `std` feature flag and the
+  `rayon` dependency, so it can no longer be enabled in a `no_std` build.
+- `orchard::tree::MerkleHashOrchard::combine_batch` now runs in variable time.
+  It returns the same nodes as before. Use it only for public tree nodes.
+
 ## [0.16.0] - 2026-09-29
 
 ### Added

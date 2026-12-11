@@ -29,7 +29,7 @@ use crate::{
     note_encryption::{BundleDomain, OrchardDomain},
     primitives::redpallas::{self, Binding, SpendAuth},
     tree::Anchor,
-    value::{ValueCommitTrapdoor, ValueCommitment, ValueSum},
+    value::{ValueCommitment, ValueSum},
     Proof, ProtocolVersion, ValuePool,
 };
 
@@ -545,6 +545,8 @@ impl Flags {
 
 /// Defines the authorization type of an Orchard bundle.
 pub trait Authorization: fmt::Debug {
+    /// Tree root representation; complete states require a concrete root.
+    type Anchor: Copy + fmt::Debug + Into<Option<Anchor>>;
     /// The authorization type of an Orchard action.
     type SpendAuth: fmt::Debug;
 }
@@ -561,7 +563,7 @@ pub struct Bundle<T: Authorization, V, D: Domain = crate::note_encryption::Orcha
     /// The net value moved out of the Orchard shielded pool.
     value_balance: V,
     /// The root of the Orchard commitment tree that this bundle commits to.
-    anchor: Anchor,
+    anchor: T::Anchor,
     /// The authorization for this bundle.
     authorization: T,
     /// The value pool and protocol version this bundle is encoded under.
@@ -633,7 +635,7 @@ impl<T: Authorization, V, D: Domain> Bundle<T, V, D> {
         actions: NonEmpty<Action<T::SpendAuth, D>>,
         flags: Flags,
         value_balance: V,
-        anchor: Anchor,
+        anchor: T::Anchor,
         authorization: T,
         bundle_version: BundleVersion,
     ) -> Self {
@@ -665,8 +667,10 @@ impl<T: Authorization, V, D: Domain> Bundle<T, V, D> {
         &self.value_balance
     }
 
-    /// Returns the root of the Orchard commitment tree that this bundle commits to.
-    pub fn anchor(&self) -> &Anchor {
+    /// Returns the root representation selected by the authorization state.
+    ///
+    /// Complete states return a concrete root. Effects-only bundles may omit it.
+    pub fn anchor(&self) -> &T::Anchor {
         &self.anchor
     }
 
@@ -714,9 +718,23 @@ impl<T: Authorization, V, D: Domain> Bundle<T, V, D> {
     }
 
     /// Transitions this bundle from one authorization state to another.
-    pub fn map_authorization<R, U: Authorization>(
+    pub fn map_authorization<R, U>(
         self,
         context: &mut R,
+        spend_auth: impl FnMut(&mut R, &T, T::SpendAuth) -> U::SpendAuth,
+        step: impl FnOnce(&mut R, T) -> U,
+    ) -> Bundle<U, V, D>
+    where
+        U: Authorization<Anchor = T::Anchor>,
+    {
+        self.map_authorization_with_anchor(context, |_, anchor| anchor, spend_auth, step)
+    }
+
+    /// Transitions authorization and maps the anchor representation.
+    pub fn map_authorization_with_anchor<R, U: Authorization>(
+        self,
+        context: &mut R,
+        anchor: impl FnOnce(&mut R, T::Anchor) -> U::Anchor,
         mut spend_auth: impl FnMut(&mut R, &T, T::SpendAuth) -> U::SpendAuth,
         step: impl FnOnce(&mut R, T) -> U,
     ) -> Bundle<U, V, D> {
@@ -727,16 +745,30 @@ impl<T: Authorization, V, D: Domain> Bundle<T, V, D> {
                 .map(|a| a.map(|a_auth| spend_auth(context, &authorization, a_auth))),
             flags: self.flags,
             value_balance: self.value_balance,
-            anchor: self.anchor,
+            anchor: anchor(context, self.anchor),
             authorization: step(context, authorization),
             bundle_version: self.bundle_version,
         }
     }
 
     /// Transitions this bundle from one authorization state to another.
-    pub fn try_map_authorization<R, U: Authorization, E>(
+    pub fn try_map_authorization<R, U, E>(
         self,
         context: &mut R,
+        spend_auth: impl FnMut(&mut R, &T, T::SpendAuth) -> Result<U::SpendAuth, E>,
+        step: impl FnOnce(&mut R, T) -> Result<U, E>,
+    ) -> Result<Bundle<U, V, D>, E>
+    where
+        U: Authorization<Anchor = T::Anchor>,
+    {
+        self.try_map_authorization_with_anchor(context, |_, anchor| Ok(anchor), spend_auth, step)
+    }
+
+    /// Transitions authorization and maps the anchor, returning the first mapping error.
+    pub fn try_map_authorization_with_anchor<R, U: Authorization, E>(
+        self,
+        context: &mut R,
+        anchor: impl FnOnce(&mut R, T::Anchor) -> Result<U::Anchor, E>,
         mut spend_auth: impl FnMut(&mut R, &T, T::SpendAuth) -> Result<U::SpendAuth, E>,
         step: impl FnOnce(&mut R, T) -> Result<U, E>,
     ) -> Result<Bundle<U, V, D>, E> {
@@ -751,14 +783,17 @@ impl<T: Authorization, V, D: Domain> Bundle<T, V, D> {
             actions: NonEmpty::from_vec(new_actions).unwrap(),
             flags: self.flags,
             value_balance: self.value_balance,
-            anchor: self.anchor,
+            anchor: anchor(context, self.anchor)?,
             authorization: step(context, authorization)?,
             bundle_version: self.bundle_version,
         })
     }
 
     #[cfg(feature = "circuit")]
-    pub(crate) fn to_instances(&self) -> Vec<Instance> {
+    pub(crate) fn to_instances(&self) -> Vec<Instance>
+    where
+        T: Authorization<Anchor = Anchor>,
+    {
         self.actions
             .iter()
             .map(|a| a.to_instance(self.flags, self.anchor))
@@ -766,7 +801,10 @@ impl<T: Authorization, V, D: Domain> Bundle<T, V, D> {
     }
 
     #[cfg(all(feature = "circuit", feature = "zsa"))]
-    pub(crate) fn to_zsa_instances(&self, enable_zsa: bool) -> Vec<crate::circuit::ZsaInstance> {
+    pub(crate) fn to_zsa_instances(&self, enable_zsa: bool) -> Vec<crate::circuit::ZsaInstance>
+    where
+        T: Authorization<Anchor = Anchor>,
+    {
         self.actions
             .iter()
             .map(|action| action.to_zsa_instance(self.flags, self.anchor, enable_zsa))
@@ -877,7 +915,8 @@ impl<T: Authorization, V: Copy + Into<i64>> Bundle<T, V, OrchardDomain> {
     /// # Errors
     ///
     /// Returns [`CommitmentError::InvalidTransactionVersion`] if `tx_version` is not valid for the
-    /// bundle's [`BundleVersion`] (e.g. an Ironwood bundle committed with [`TxVersion::V5`]).
+    /// bundle's [`BundleVersion`] (e.g. an Ironwood bundle committed with [`TxVersion::V5`]),
+    /// or [`CommitmentError::MissingAnchor`] if version 5 effects lack an anchor.
     pub fn commitment(&self, tx_version: TxVersion) -> Result<BundleCommitment, CommitmentError> {
         hash_bundle_txid_data(self, tx_version).map(BundleCommitment)
     }
@@ -893,10 +932,7 @@ impl<T: Authorization, V: Copy + Into<i64>> Bundle<T, V, OrchardDomain> {
             .iter()
             .map(|a| a.cv_net())
             .sum::<ValueCommitment>()
-            - ValueCommitment::derive(
-                ValueSum::from_raw(self.value_balance.into()),
-                ValueCommitTrapdoor::zero(),
-            ))
+            - ValueCommitment::derive_public(ValueSum::from_raw(self.value_balance.into())))
         .into_bvk()
     }
 }
@@ -915,10 +951,7 @@ impl<T: Authorization, V: Copy + Into<i64>> Bundle<T, V, crate::zsa::OrchardZSAD
             .iter()
             .map(|action| action.cv_net())
             .sum::<ValueCommitment>()
-            - ValueCommitment::derive(
-                ValueSum::from_raw(self.value_balance.into()),
-                ValueCommitTrapdoor::zero(),
-            ))
+            - ValueCommitment::derive_public(ValueSum::from_raw(self.value_balance.into())))
         .into_bvk()
     }
 }
@@ -942,11 +975,15 @@ impl<V> Bundle<Authorized, V, crate::zsa::OrchardZSADomain> {
     }
 }
 
-/// Marker type for a bundle that contains no authorizing data.
+/// Marker type for effects without proofs or signatures.
+///
+/// The anchor is `None` when authorizing data was pruned and `Some` when it is
+/// required as an effect by the transaction format.
 #[derive(Clone, Debug)]
 pub struct EffectsOnly;
 
 impl Authorization for EffectsOnly {
+    type Anchor = Option<Anchor>;
     type SpendAuth = ();
 }
 
@@ -956,7 +993,8 @@ impl<V> Bundle<EffectsOnly, V, OrchardDomain> {
     /// An effects-only bundle carries no proof, so there is no proof size to validate, and flags
     /// are not checked against circuit support (there is no proof key to check against). The flags
     /// are, however, checked for representability under `bundle_version`, so that the resulting
-    /// bundle is safe to serialize and commit to.
+    /// flags have a canonical encoding. A version 5 commitment additionally
+    /// requires `anchor` to be `Some`; version 6 does not commit to the anchor.
     ///
     /// # Errors
     ///
@@ -966,7 +1004,7 @@ impl<V> Bundle<EffectsOnly, V, OrchardDomain> {
         actions: NonEmpty<Action<<EffectsOnly as Authorization>::SpendAuth>>,
         flags: Flags,
         value_balance: V,
-        anchor: Anchor,
+        anchor: Option<Anchor>,
         authorization: EffectsOnly,
         bundle_version: BundleVersion,
     ) -> Result<Self, BundleError> {
@@ -983,6 +1021,16 @@ impl<V> Bundle<EffectsOnly, V, OrchardDomain> {
 }
 
 /// Authorizing data for a bundle of actions, ready to be committed to the ledger.
+///
+/// Complete bundles cannot carry an absent anchor:
+/// ```compile_fail
+/// use orchard::{Bundle, bundle::Authorized};
+/// fn remove_anchor(bundle: Bundle<Authorized, i64>) -> Bundle<Authorized, i64> {
+///     bundle.map_authorization_with_anchor(
+///         &mut (), |_, _| None, |_, _, signature| signature, |_, auth| auth,
+///     )
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Authorized {
     proof: Proof,
@@ -990,6 +1038,7 @@ pub struct Authorized {
 }
 
 impl Authorization for Authorized {
+    type Anchor = Anchor;
     type SpendAuth = redpallas::Signature<SpendAuth>;
 }
 
@@ -1061,6 +1110,8 @@ impl core::error::Error for BundleError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CommitmentError {
+    /// A version 5 commitment requires a real effecting anchor.
+    MissingAnchor,
     /// The requested transaction version is not valid for the bundle's [`BundleVersion`].
     ///
     /// Ironwood bundles exist only in v6 transactions, so an Ironwood bundle
@@ -1071,6 +1122,7 @@ pub enum CommitmentError {
 impl fmt::Display for CommitmentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CommitmentError::MissingAnchor => f.write_str("version 5 effects require an anchor"),
             CommitmentError::InvalidTransactionVersion => write!(
                 f,
                 "Ironwood bundles can only be committed in a v6 transaction",
@@ -1211,9 +1263,7 @@ pub struct BundleAuthorizingCommitment(pub Blake2bHash);
 pub mod testing {
     use alloc::vec::Vec;
 
-    use group::ff::FromUniformBytes;
     use nonempty::NonEmpty;
-    use pasta_curves::pallas;
     use rand::{rngs::StdRng, SeedableRng};
     use reddsa::orchard::SpendAuth;
 
@@ -1223,6 +1273,7 @@ pub mod testing {
     use crate::{
         bundle::BundleVersion,
         primitives::redpallas::{self, testing::arb_binding_signing_key},
+        tree::testing::arb_merkle_hash,
         value::{testing::arb_note_value_bounded, NoteValue, ValueSum, MAX_NOTE_VALUE},
         Anchor, NoteVersion, Proof,
     };
@@ -1338,15 +1389,6 @@ pub mod testing {
     }
 
     prop_compose! {
-        fn arb_base()(bytes in prop::array::uniform32(0u8..)) -> pallas::Base {
-            // Instead of rejecting out-of-range bytes, let's reduce them.
-            let mut buf = [0; 64];
-            buf[..32].copy_from_slice(&bytes);
-            pallas::Base::from_uniform_bytes(&buf)
-        }
-    }
-
-    prop_compose! {
         /// Generate an arbitrary unauthorized bundle. This bundle does not
         /// necessarily respect consensus rules; for that use
         /// [`crate::builder::testing::arb_bundle`]
@@ -1357,7 +1399,7 @@ pub mod testing {
         )
         (
             acts in vec(arb_unauthorized_action_n(bundle_version.note_version(), n_actions, flags), n_actions),
-            anchor in arb_base().prop_map(Anchor::from),
+            anchor in arb_merkle_hash().prop_map(Anchor::from),
             flags in Just(flags),
             bundle_version in Just(bundle_version),
         ) -> Bundle<Unauthorized, ValueSum> {
@@ -1368,7 +1410,7 @@ pub mod testing {
                 NonEmpty::from_vec(actions).unwrap(),
                 flags,
                 balances.into_iter().sum::<Result<ValueSum, _>>().unwrap(),
-                anchor,
+                Some(anchor),
                 super::EffectsOnly,
                 bundle_version,
             )
@@ -1387,7 +1429,7 @@ pub mod testing {
         )
         (
             acts in vec(arb_action_n(bundle_version.note_version(), n_actions, flags), n_actions),
-            anchor in arb_base().prop_map(Anchor::from),
+            anchor in arb_merkle_hash().prop_map(Anchor::from),
             sk in arb_binding_signing_key(),
             rng_seed in prop::array::uniform32(prop::num::u8::ANY),
             // A fake proof of the canonical length, so the bundle passes `try_from_parts`.
@@ -1426,6 +1468,7 @@ pub(crate) mod tests {
     use super::{
         Authorized, Bundle, BundleError, BundleVersion, CommitmentError, Flags, TxVersion,
     };
+    use crate::value::{ValueCommitTrapdoor, ValueCommitment, ValueSum};
     use crate::Proof;
 
     #[cfg(feature = "circuit")]
@@ -1657,6 +1700,33 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn binding_validating_key_matches_constant_time_commitment(bundle in arb_bundle(3)) {
+            // A value balance outside `i64` cannot appear in a transaction, and
+            // `binding_validating_key` is only defined for balances that convert to it.
+            let bundle = bundle.try_map_value_balance(i64::try_from);
+            prop_assume!(bundle.is_ok());
+            let bundle = bundle.unwrap();
+
+            // Recompute the key with the constant-time constructor, which never reads
+            // the fixed-base table behind `derive_public`.
+            let expected = (bundle
+                .actions()
+                .iter()
+                .map(|a| a.cv_net())
+                .sum::<ValueCommitment>()
+                - ValueCommitment::derive(
+                    ValueSum::from_raw(*bundle.value_balance()),
+                    ValueCommitTrapdoor::zero(),
+                ))
+            .into_bvk();
+
+            prop_assert_eq!(
+                <[u8; 32]>::from(bundle.binding_validating_key()),
+                <[u8; 32]>::from(expected)
+            );
+        }
+
+        #[test]
         fn commitment_hashes_the_wire_flag_byte(bundle in arb_bundle(3)) {
             let actions = bundle.actions().clone();
             let anchor = *bundle.anchor();
@@ -1729,6 +1799,30 @@ pub(crate) mod tests {
                 ironwood.authorizing_commitment(TxVersion::V5),
                 Err(CommitmentError::InvalidTransactionVersion)
             ));
+        }
+
+        #[test]
+        fn native_effects_allow_absent_anchors(bundle in arb_bundle(3)) {
+            let _: &crate::Anchor = bundle.anchor();
+            let bundle = bundle.try_map_value_balance(|_| Ok::<_, ()>(0i64)).unwrap();
+            let expected_v5 = bundle.commitment(TxVersion::V5).ok().map(|commitment| commitment.0);
+            let expected_v6 = bundle.commitment(TxVersion::V6).unwrap().0;
+            let effects = bundle.clone().map_authorization_with_anchor(
+                &mut (), |_, _| None, |_, _, _| (), |_, _| super::EffectsOnly,
+            );
+            prop_assert!(effects.anchor().is_none());
+            prop_assert_eq!(effects.commitment(TxVersion::V6).unwrap().0, expected_v6);
+            prop_assert_eq!(effects.commitment(TxVersion::V5).unwrap_err(),
+                if expected_v5.is_some() { CommitmentError::MissingAnchor } else { CommitmentError::InvalidTransactionVersion });
+            for (effect, action) in effects.actions().iter().zip(bundle.actions()) {
+                prop_assert_eq!(effect.nullifier(), action.nullifier());
+                prop_assert_eq!(effect.cmx(), action.cmx());
+            }
+            let retained = bundle.map_authorization_with_anchor(
+                &mut (), |_, anchor| Some(anchor), |_, _, _| (), |_, _| super::EffectsOnly,
+            );
+            prop_assert!(retained.anchor().is_some());
+            prop_assert_eq!(retained.commitment(TxVersion::V5).ok().map(|commitment| commitment.0), expected_v5);
         }
 
         /// The anchor bytes are included in the transaction-ID digest for the v5 format and in
