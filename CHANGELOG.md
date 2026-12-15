@@ -12,6 +12,43 @@ and this project adheres to Rust's notion of
   domain, and generic proof-instance APIs while adopting the 0.16 dependency family.
 - ZSA RNG APIs use `rand_core 0.10` traits; vanilla PCZT decryption helpers explicitly
   decline the distinct ZSA protocol instead of choosing a vanilla domain.
+## [0.17.0] - 2026-12-13
+
+### Added
+- `orchard::pczt::UpdaterError::{AlreadyProven, AnchorNotDeferred}`
+- `orchard::pczt::ProverError::WitnessAnchorMismatch`
+- `orchard::pczt::TxExtractorError::AnchorDeferred`
+
+### Changed
+- `orchard::pczt::Bundle::anchor` returns `&Option<Anchor>`. It is `None` while
+  the anchor is deferred (ZIP 374), where it previously returned the empty-tree
+  root as a placeholder.
+- `orchard::pczt::Bundle::parse` takes its `anchor` as an `Option<[u8; 32]>`.
+  `None` yields a bundle whose anchor is deferred.
+- `orchard::pczt::Updater::set_anchor` returns `Result<(), UpdaterError>`. It
+  returns `UpdaterError::AnchorNotDeferred` for a bundle whose anchor is not
+  deferred, including on a second call, and `UpdaterError::AlreadyProven` for a
+  bundle that already has a proof. It previously replaced the anchor of any
+  bundle and kept its proof.
+- `orchard::pczt::Bundle::create_proof` returns
+  `ProverError::WitnessAnchorMismatch`, before proving, if a spend of non-zero
+  value has a `witness` that does not root its note to the bundle's anchor. It
+  previously produced a proof that would not verify.
+- `orchard::pczt::Bundle::extract_effects` gives a deferred-anchor bundle no
+  anchor, rather than the empty-tree placeholder.
+- `orchard::pczt::Bundle::extract` returns `TxExtractorError::AnchorDeferred`,
+  rather than `TxExtractorError::MissingProof`, for a deferred-anchor bundle
+  with actions.
+
+### Removed
+- `orchard::pczt::Bundle::anchor_deferred`. Use `Bundle::anchor().is_none()`.
+
+### Fixed
+- `orchard::builder::Builder::{add_spend, add_spend_unwitnessed}` return
+  `SpendError::SpendsDisabled` on a builder with spends disabled. They
+  previously returned `SpendError::AnchorDeferred` or
+  `SpendError::WitnessRequired` when the spend did not match the builder's
+  anchor mode.
 
 ## [0.17.0-pre.0] - 2026-12-08
 
